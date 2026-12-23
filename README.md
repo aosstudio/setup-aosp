@@ -1,20 +1,23 @@
 # AOSStudio Setup Action
 
-Use the SDK setup action in a GitHub Actions step on Linux x86-64. The action downloads the AOSStudio SDK and JDK Nightlies from their `latest` tags and installs the requested packages. The runner needs Python 3.12 or newer, curl and Bubblewrap with user namespaces enabled.
+Install Android SDK packages on a Linux x86-64 runner with glibc, Python 3.12 or newer and curl. The action uses the [AOSStudio SDK catalog](https://github.com/aosstudio/sdk/releases/tag/latest) and a private JDK for package management. It preserves your project's Java settings.
 
-The workflow interface is compatible with `android-actions/setup-android` v4, including its `with` inputs and subsequent `sdkmanager --install` steps for packages and versions available in the AOSStudio SDK repository. [Upstream action](https://github.com/android-actions/setup-android)
+Use the same package IDs in the `packages` input and in later `sdkmanager` steps.
 
 ```yaml
-- name: Set up the AOSStudio SDK
-  uses: aosstudio/setup-aosp@main
+- uses: aosstudio/setup-aosp@main
   with:
-    packages: 'platforms;android-37.0 build-tools;36.0.0 platform-tools'
+    packages: 'platforms;android-37.0 build-tools;36.0.0 platform-tools cmake;3.31.6'
 
-- run: sdkmanager --install "platforms;android-37.0"
+- run: sdkmanager --install 'ndk;28.2.13676358'
 ```
 
-Add `ndk;28.2.13676358` to `packages`, or run `sdkmanager --install 'ndk;28.2.13676358'` in a later step. The action downloads the AOSStudio NDK Nightly on demand and installs it at `$ANDROID_HOME/ndk/28.2.13676358`. Set the project's Gradle `ndkVersion` to the same version.
+The action sets `ANDROID_HOME` and `ANDROID_SDK_ROOT` and adds the SDK tools to `PATH`. Set up Java separately for Gradle builds. To see available versions, run `sdkmanager --list`.
 
-The step sets `ANDROID_HOME`, `ANDROID_SDK_ROOT` and `PATH` for subsequent steps. The default package list is `platform-tools`. Set `packages` to an empty string to install just Command-Line Tools. Both legacy license inputs are accepted and ignored. Use package IDs and versions present in the SDK repository.
+The action accepts the inputs of [android-actions/setup-android v4](https://github.com/android-actions/setup-android) for packages available in the AOSStudio catalog.
 
-[LICENSE](LICENSE) covers the action and helper scripts in this repository. The SDK, JDK and other packages used by the action retain their respective licenses.
+- `packages` defaults to `platform-tools`. Use an empty string for Command-Line Tools alone. The obsolete `tools` package is skipped with a warning.
+- `cmdline-tools-version` takes an SDK version such as `24.0`. The action reports the installed version in the `ANDROID_COMMANDLINE_TOOLS_VERSION` output.
+- `accept-android-sdk-licenses` and `log-accepted-android-sdk-licenses` are accepted and ignored.
+
+[LICENSE](LICENSE) covers this action and its helper scripts. The JDK and SDK packages retain their respective licenses.

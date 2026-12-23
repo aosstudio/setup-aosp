@@ -1,30 +1,19 @@
 import hashlib
-import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
-from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-NIGHTLY_ASSETS = {
-    "sdk": "aosstudio-sdk-37.0-linux-x86_64.tar.gz",
-    "jdk": "aosstudio-jdk-21.0.13.1-2-linux-x86_64.tar.gz",
-}
-INSTALLER_COMMIT = "fb3dde149b8c43eb1a81a1075ad92b5b353a3d4e"
-INSTALLER_SCRIPT = "installer/scripts/install_sdk.py"
-INSTALLER_FILES = (
-    "scripts/install_sdk.py",
-    "scripts/sdk_feed.py",
-    "scripts/sdk_runtime.py",
-    "locks/release.json",
-)
-NDK_VERSION = "28.2.13676358"
-NDK_PACKAGE = f"ndk;{NDK_VERSION}"
+CLI_VERSION = "24.0"
+JDK_URL = "https://github.com/aosstudio/jdk/releases/download/v21.0.13.1%2B2-1/aosstudio-jdk-21.0.13.1-2-x86_64-linux-gnu.tar.gz"
+JDK_SHA256 = "8f00f0ccd3a0d5fa5374a9de12baf199b119b0228ae1370c38ffb36f0a789333"
+CLI_URL = f"https://github.com/aosstudio/cmdline-tools/releases/download/v{CLI_VERSION}-2/aosstudio-cmdline-tools-{CLI_VERSION}-x86_64-linux-gnu.zip"
+CLI_SHA256 = "5d6e9261424c70ac0629a5e138fd0577c2704317b6738a21bb5f256a669b57ba"
 
 
-def download(url: str, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def download(url: str, path: Path, digest: str) -> None:
     subprocess.run(
         [
             "curl",
@@ -41,89 +30,68 @@ def download(url: str, path: Path) -> None:
             "--proto-redir",
             "=https",
             "--output",
-            str(path),
+            path,
             url,
         ],
         check=True,
     )
+    with path.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+            raise ValueError(f"SHA-256 mismatch for {url}")
 
 
-def prepare_inputs(directory: Path) -> None:
-    directory.mkdir()
-    with TemporaryDirectory(dir=directory) as temporary:
-        for repo, filename in NIGHTLY_ASSETS.items():
-            print(f"Downloading the AOSStudio {repo} Nightly", flush=True)
-            path = Path(temporary) / filename
-            url = f"https://github.com/aosstudio/{repo}/releases/download/latest/{filename}"
-            download(url, path)
-            with tarfile.open(path, "r:gz") as archive:
-                archive.extractall(directory / repo, filter="data")
-            path.unlink()
-
-    installer = directory / "installer"
-    for file in INSTALLER_FILES:
-        url = (
-            f"https://raw.githubusercontent.com/aosstudio/sdk/{INSTALLER_COMMIT}/{file}"
+def write_cli_feed(tools: Path, package: str) -> None:
+    # Both repository schemas and the add-on list are queried by sdkmanager.
+    major, minor = CLI_VERSION.split(".")
+    (tools.parent / "addons_list-7.xml").write_text(
+        '<sdk-addons-list xmlns="http://schemas.android.com/sdk/android/addons-list/7"/>',
+        encoding="utf-8",
+    )
+    for schema in (3, 4):
+        (tools.parent / f"repository2-{schema}.xml").write_text(
+            f"""<s:sdk-repository xmlns:s="http://schemas.android.com/sdk/android/repo/repository2/0{schema}"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns:g="http://schemas.android.com/repository/android/generic/02">
+  <remotePackage path="{package}">
+    <type-details xsi:type="g:genericDetailsType"/>
+    <revision><major>{major}</major><minor>{minor}</minor></revision>
+    <display-name>{package}</display-name>
+    <archives><archive><complete>
+      <size>{tools.stat().st_size}</size>
+      <checksum type="sha-256">{CLI_SHA256}</checksum>
+      <url>{tools.name}</url>
+    </complete></archive></archives>
+  </remotePackage>
+</s:sdk-repository>""",
+            encoding="utf-8",
         )
-        download(url, installer / file)
-    lock = json.loads((installer / "locks/release.json").read_text(encoding="utf-8"))
-    manager_asset = lock["components"]["cmdline-tools"]["name"]
-    with ZipFile(directory / "sdk/feed" / manager_asset) as archive:
-        archive.extractall(directory / "bootstrap")
-    (directory / "bootstrap/cmdline-tools/bin/sdkmanager").chmod(0o755)
 
 
-def prepare_ndk(feed: Path) -> None:
-    indexes = []
-    for path in sorted(feed.glob("repository2-*.xml")):
-        tree = ET.parse(path)
-        if tree.getroot().find(f"./remotePackage[@path='{NDK_PACKAGE}']") is None:
-            indexes.append((path, tree))
-    if not indexes:
-        return
-
-    filename = f"aosstudio-ndk-{NDK_VERSION}-linux-x86_64.zip"
-    archive = feed / filename
-    if not archive.is_file():
-        with TemporaryDirectory(dir=feed) as work:
-            candidate = Path(work) / filename
-            print(f"Downloading the AOSStudio NDK {NDK_VERSION} Nightly", flush=True)
-            download(
-                f"https://github.com/aosstudio/ndk/releases/download/latest/{filename}",
-                candidate,
+def bootstrap(sdk: Path, version: str, packages: list[str]) -> None:
+    with TemporaryDirectory(dir=sdk.parent) as directory:
+        work = Path(directory)
+        archive = work / "jdk.tar.gz"
+        download(JDK_URL, archive, JDK_SHA256)
+        with tarfile.open(archive) as jdk_tar:
+            jdk_tar.extractall(sdk.parent / "jdk", filter="data")
+        tools = work / "tools.zip"
+        download(CLI_URL, tools, CLI_SHA256)
+        with ZipFile(tools) as cli:
+            cli.extractall(work)
+        manager = work / "cmdline-tools/bin/sdkmanager"
+        manager.chmod(0o755)
+        sdk.mkdir()
+        requested = [f"cmdline-tools;{version}", *packages]
+        package = f"cmdline-tools;{CLI_VERSION}"
+        if package in requested:
+            write_cli_feed(tools, package)
+            subprocess.run(
+                [manager, f"--sdk_root={sdk}", "--install", package],
+                env={**os.environ, "SDK_TEST_BASE_URL": work.as_uri() + "/"},
+                check=True,
             )
-            with ZipFile(candidate) as package:
-                properties = package.read(f"ndk-{NDK_VERSION}/source.properties")
-            if f"Pkg.Revision = {NDK_VERSION}".encode() not in properties.splitlines():
-                raise ValueError(f"Unexpected NDK revision in {filename}")
-            candidate.replace(archive)
-    with archive.open("rb") as source:
-        checksum = hashlib.file_digest(source, "sha1").hexdigest()
-    xsi = "http://www.w3.org/2001/XMLSchema-instance"
-    ET.register_namespace("xsi", xsi)
-    for path, tree in indexes:
-        root = tree.getroot()
-        ET.register_namespace("s", root.tag.partition("}")[0][1:])
-        root.set("xmlns:g", "http://schemas.android.com/repository/android/generic/02")
-        package_info = ET.SubElement(root, "remotePackage", path=NDK_PACKAGE)
-        ET.SubElement(
-            package_info, "type-details", {f"{{{xsi}}}type": "g:genericDetailsType"}
-        )
-        revision = ET.SubElement(package_info, "revision")
-        for name, value in zip(
-            ("major", "minor", "micro"), NDK_VERSION.split("."), strict=True
-        ):
-            ET.SubElement(revision, name).text = value
-        ET.SubElement(
-            package_info, "display-name"
-        ).text = f"AOSStudio NDK {NDK_VERSION}"
-        choice = ET.SubElement(ET.SubElement(package_info, "archives"), "archive")
-        complete = ET.SubElement(choice, "complete")
-        ET.SubElement(complete, "size").text = str(archive.stat().st_size)
-        ET.SubElement(complete, "checksum", type="sha1").text = checksum
-        ET.SubElement(complete, "url").text = filename
-        ET.SubElement(choice, "host-os").text = "linux"
-        ET.SubElement(choice, "host-arch").text = "x64"
-        temporary = path.with_suffix(".xml.new")
-        tree.write(temporary, encoding="utf-8", xml_declaration=True)
-        temporary.replace(path)
+            requested = [p for p in requested if p != package]
+        if requested:
+            subprocess.run(
+                [manager, f"--sdk_root={sdk}", "--install", *requested], check=True
+            )
