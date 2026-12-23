@@ -32,7 +32,7 @@ jobs:
         id: setup
         uses: ./
         with:
-          packages: platform-tools
+          packages: tools platform-tools cmake;3.22.1
 
       - name: Verify setup and incremental package installation
         env:
@@ -44,10 +44,13 @@ jobs:
           test "$(command -v sdkmanager)" = "$GITHUB_WORKSPACE/scripts/bin/sdkmanager"
           test "$CMDLINE_TOOLS_VERSION" = 24.0
           test "$(sdkmanager --version)" = "$CMDLINE_TOOLS_VERSION"
+          "$ANDROID_HOME/cmake/3.22.1/bin/cmake" --version
           test ! -e "$ANDROID_HOME/platforms/android-37.0"
           test ! -e "$ANDROID_HOME/ndk/$NDK_VERSION"
-          sdkmanager --install 'platforms;android-37.0' 'build-tools;36.0.0' "ndk;$NDK_VERSION"
+          sdkmanager --install 'platforms;android-37.0' 'build-tools;36.0.0' "ndk;$NDK_VERSION" 'cmake;3.31.6' 'agp;9.5.3'
           test -s "$ANDROID_HOME/platforms/android-37.0/android.jar"
+          test -s "$ANDROID_HOME/aosstudio/agp.init.gradle"
+          test -s "$ANDROID_HOME/aosstudio/env.sh"
           test -x "$ANDROID_HOME/build-tools/36.0.0/aapt2"
           grep -Fx "Pkg.Revision = $NDK_VERSION" "$ANDROID_HOME/ndk/$NDK_VERSION/source.properties"
           test -x "$ANDROID_HOME/ndk/$NDK_VERSION/ndk-build"
@@ -56,19 +59,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aosstudio/sdk
-          ref: fb3dde149b8c43eb1a81a1075ad92b5b353a3d4e
+          ref: 8b1d6a6cba835b7eaac9601142da14b79a5cbd35
           path: out/sdk-fixtures
+          submodules: true
           persist-credentials: false
 
-      - name: Build and verify the Java and Kotlin apps
+      - name: Build and verify the Java, Kotlin and JNI apps
         run: |
           work=$(mktemp -d "$RUNNER_TEMP/aos-apps.XXXXXXXX")
-          agp="$work/aosstudio-agp-9.5.2-maven.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 \
-            --proto '=https' --proto-redir '=https' --output "$agp" \
-            https://github.com/aosstudio/agp/releases/download/latest/aosstudio-agp-9.5.2-maven.tar.gz
           python ci/verify_apps.py --sdk-source out/sdk-fixtures \
-            --android-home "$ANDROID_HOME" --agp "$agp" --work "$work"
+            --android-home "$ANDROID_HOME" --work "$work"
 
       - name: Set up the SDK and NDK with the checked-out action
         uses: ./

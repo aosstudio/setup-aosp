@@ -11,7 +11,7 @@ import tarfile
 from tempfile import mkdtemp
 from zipfile import BadZipFile
 
-from sdk_inputs import INSTALLER_SCRIPT, NDK_PACKAGE, prepare_inputs, prepare_ndk
+from sdk_inputs import CLI_VERSION, bootstrap
 
 SCRIPTS = Path(__file__).resolve().parent
 
@@ -23,31 +23,23 @@ def required_environment(name: str) -> str:
     return value
 
 
-def install_packages(
-    destination: Path,
-    packages: list[str],
-    *,
-    add: bool = False,
-) -> None:
-    inputs = destination.parent / "inputs"
-    feed = inputs / "sdk/feed"
-    if NDK_PACKAGE in packages:
-        prepare_ndk(feed)
-    arguments: list[str | Path] = [
-        sys.executable,
-        inputs / INSTALLER_SCRIPT,
-        "--destination",
-        destination,
-        "--feed",
-        feed,
-        "--jdk",
-        inputs / "jdk",
-        "--manager",
-        inputs / "bootstrap/cmdline-tools",
-    ]
-    if add:
-        arguments.append("--add")
-    subprocess.run([*arguments, "--", *packages], check=True)
+def requested_packages(packages: list[str]) -> list[str]:
+    if "tools" in packages:
+        print("::warning::Skipping obsolete SDK package 'tools'", file=sys.stderr)
+    for package in packages:
+        if package.startswith("-"):
+            raise ValueError(f"Expected a package ID, got {package}")
+    return [p for p in packages if p != "tools"]
+
+
+def configure_manager(sdk: Path) -> None:
+    # Only this subprocess uses the private JDK and Android preferences.
+    os.environ.update(
+        JAVA_HOME=str(sdk.parent / "jdk"),
+        ANDROID_HOME=str(sdk),
+        ANDROID_SDK_ROOT=str(sdk),
+        ANDROID_USER_HOME=str(sdk.parent / "android-user"),
+    )
 
 
 def append_runner_file(name: str, values: list[str]) -> None:
@@ -61,35 +53,20 @@ def append_runner_file(name: str, values: list[str]) -> None:
 def setup() -> None:
     if sys.platform != "linux" or platform.machine() != "x86_64":
         raise ValueError("The AOSStudio SDK Release targets Linux x86-64")
-    if shutil.which("bwrap") is None:
-        raise ValueError("Bubblewrap (bwrap) must be installed on the runner")
     run_directory = Path(required_environment("RUNNER_TEMP")).resolve(strict=True)
     for name in ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT"):
         required_environment(name)
-    version = os.environ.get("AOS_SDK_CMDLINE_VERSION", "").strip()
-    if version and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
+    version = os.environ.get("AOS_SDK_CMDLINE_VERSION", "").strip() or CLI_VERSION
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
         raise ValueError("Malformed Command-Line Tools version")
     packages = os.environ.get("AOS_SDK_PACKAGES", "platform-tools").split()
-    if "tools" in packages:
-        print("Skipping obsolete SDK package 'tools'", file=sys.stderr)
     state = Path(mkdtemp(prefix="aos-sdk-", dir=run_directory))
     sdk = state / "sdk"
     try:
-        inputs = state / "inputs"
-        prepare_inputs(inputs)
-        if not version:
-            defaults = subprocess.check_output(
-                [sys.executable, inputs / INSTALLER_SCRIPT, "--default-packages"],
-                text=True,
-            )
-            (default_cli,) = (
-                package
-                for package in defaults.splitlines()
-                if package.startswith("cmdline-tools;")
-            )
-            version = default_cli.removeprefix("cmdline-tools;")
-        requested = [f"cmdline-tools;{version}", *(x for x in packages if x != "tools")]
-        install_packages(sdk, requested)
+        configure_manager(sdk)
+        bootstrap(sdk, version, requested_packages(packages))
+        if not (sdk / "cmdline-tools" / version / "bin/sdkmanager").is_file():
+            raise ValueError(f"Command-Line Tools {version} was not installed")
     except (
         OSError,
         ValueError,
@@ -123,21 +100,31 @@ def manage(arguments: list[str]) -> None:
     )
     command = parser.add_mutually_exclusive_group()
     command.add_argument("--install", action="store_true")
-    command.add_argument("--version", action="store_true")
+    for flag in ("--version", "--list", "--list_installed"):
+        command.add_argument(flag, dest="query", action="store_const", const=flag)
     parser.add_argument("--sdk_root", type=Path)
     parser.add_argument("packages", nargs="*")
     options = parser.parse_args(arguments)
     sdk = Path(required_environment("AOS_SDK_MANAGED_ROOT")).resolve(strict=True)
     if options.sdk_root is not None and options.sdk_root.resolve() != sdk:
         raise ValueError(f"SDK package manager is configured for {sdk}")
-    if options.version and not options.packages:
-        print(required_environment("AOS_SDK_INSTALLED_CLI"))
-        return
-    if options.version or not options.packages:
-        parser.error("Specify one or more packages to install")
+    version = required_environment("AOS_SDK_INSTALLED_CLI")
+    manager = sdk / "cmdline-tools" / version / "bin/sdkmanager"
+    if options.query:
+        if options.packages:
+            parser.error("Unexpected package arguments")
+        flags = [options.query]
+    else:
+        if not options.packages:
+            parser.error("Specify one or more packages to install")
+        packages = requested_packages(options.packages)
+        if not packages:
+            return
+        flags = ["--install", *packages]
+    configure_manager(sdk)
     with (sdk.parent / "install.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        install_packages(sdk, options.packages, add=True)
+        subprocess.run([manager, f"--sdk_root={sdk}", *flags], check=True)
 
 
 def main() -> int:
